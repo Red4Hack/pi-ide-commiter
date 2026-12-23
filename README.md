@@ -56,9 +56,13 @@ without helping write a commit message:
 - diffs use `-U2` and drop the `diff --git` / `index` / `---` / `+++` lines (the
   file name is already in the prompt), keeping rename, mode and binary notices;
 - files matching `.gitignore` (even if tracked), lockfiles (`package-lock.json`,
-  `Cargo.lock`, `go.sum`, …) and generated/binary files (`dist/`, `build/`,
+  `Cargo.lock`, `go.sum`, …) and generated/binary files (`dist/`, `coverage/`,
   `*.min.js`, `*.map`, `*.snap`, images, fonts, `.vsix`) are listed **by name**,
   never by diff;
+- likely secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, …) are also listed by name
+  only. This goes by file name: a key pasted into a source file is still sent;
+- renames send only what changed, and deleted files only the fact of the deletion;
+- the `--stat` summary and the list of omitted files stop at 100 entries;
 - recent commit subjects ride along so the model matches the repository's style.
 
 Measured on a realistic commit (three source files, one test and a 1,500-package
@@ -103,7 +107,8 @@ field — you can pin just the total and leave the rest derived.
 ## Usage
 
 Click the pi icon at the top of the **Source Control** panel. The message lands
-straight in the commit box — you review it and commit.
+straight in the commit box — you review it and commit. The progress notification has
+a cancel button, and text you type meanwhile is not overwritten without asking.
 
 If anything is staged, only the staged set is analysed. If nothing is staged, the
 whole working tree is analysed, including new files.
@@ -179,7 +184,8 @@ terminal but not in the extension. Detection is automatic and tries, in order:
 
 1. the inherited PATH (works when VS Code was launched from a terminal);
 2. the user's login shell (`$SHELL -lic 'command -v pi'`, then `-lc`) — this is
-   the step that covers the GUI launcher case;
+   the step that covers the GUI launcher case. The shell's PATH is then used to run
+   pi too, since pi needs `node`;
 3. the known install directories (`~/.bun/bin`, `~/.local/bin`, `~/.npm-global/bin`,
    `~/.volta/bin`, `/opt/homebrew/bin`, `%APPDATA%\npm`, …).
 
@@ -215,7 +221,8 @@ In the VS Code Settings UI they are grouped into five sections: *Agent (pi)*,
 | `pi-ide-commiter.replaceExistingMessage` | `false` | Overwrite the box without asking |
 
 Every key resolves per folder, so multi-root workspaces can use a different model
-per repository.
+per repository. The exceptions are `piPath` and `extraArgs`, which only work in your
+user (or remote) settings: a repository must not choose what runs on your machine.
 
 Commands: `Generate commit message`, `Select commit model`,
 `Edit commit instructions`, `Restart background agent` (which also clears the
@@ -239,7 +246,7 @@ Two behaviours of pi's RPC mode that this implementation handles explicitly:
 ## Tests and CI
 
 ```bash
-npm test            # 39 tests: framing, discovery, budget, prompt, manifest, git
+npm test            # 54 tests: framing, discovery, budget, prompt, manifest, git
 npm run test:real   # handshake against the real pi binary (spends no credit)
 ```
 

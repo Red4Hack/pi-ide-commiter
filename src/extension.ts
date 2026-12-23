@@ -99,6 +99,15 @@ async function reportError(err: unknown): Promise<void> {
 	}
 }
 
+async function confirmReplace(): Promise<boolean> {
+	const choice = await vscode.window.showWarningMessage(
+		"There is already a message in the commit box. Replace it?",
+		{ modal: true },
+		"Replace",
+	);
+	return choice === "Replace";
+}
+
 async function generateCommand(arg: unknown): Promise<void> {
 	const repo = await resolveRepository(arg);
 	if (!repo) return;
@@ -106,19 +115,14 @@ async function generateCommand(arg: unknown): Promise<void> {
 	const cwd = repo.rootUri.fsPath;
 	const settings = vscode.workspace.getConfiguration(SECTION, repo.rootUri);
 
+	const replaceSilently = settings.get<boolean>("replaceExistingMessage", false);
 	const existing = repo.inputBox.value.trim();
-	if (existing && !settings.get<boolean>("replaceExistingMessage", false)) {
-		const choice = await vscode.window.showWarningMessage(
-			"There is already a message in the commit box. Replace it?",
-			{ modal: true },
-			"Replace",
-		);
-		if (choice !== "Replace") return;
-	}
+	if (existing && !replaceSilently && !(await confirmReplace())) return;
 
 	await vscode.window.withProgress(
 		{
-			location: vscode.ProgressLocation.SourceControl,
+			// ProgressLocation.SourceControl has no cancel button.
+			location: vscode.ProgressLocation.Notification,
 			title: "pi: generating commit message…",
 			cancellable: true,
 		},
@@ -155,6 +159,13 @@ async function generateCommand(arg: unknown): Promise<void> {
 
 				const message = await agents.generate(cwd, userMessage, () => token.isCancellationRequested);
 
+				// The user may have typed while the model was working.
+				const typed = repo.inputBox.value.trim();
+				if (typed && typed !== existing && !replaceSilently && !(await confirmReplace())) {
+					log(`[gen] discarded, the user kept their own text: ${message}`);
+					return;
+				}
+
 				repo.inputBox.value = message;
 				log(`[gen] ok: ${message.split("\n")[0]}`);
 			} catch (err) {
@@ -166,7 +177,8 @@ async function generateCommand(arg: unknown): Promise<void> {
 					log("[gen] cancelled by the user");
 					return;
 				}
-				await reportError(err);
+				// Not awaited: the progress would stay up until the error is dismissed.
+				void reportError(err);
 			}
 		},
 	);

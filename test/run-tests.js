@@ -173,6 +173,37 @@ function tmpRepo() {
 		agents.dispose();
 	});
 
+	await test("a second generation for the same repository is refused", async () => {
+		const agents = makeAgent("success");
+		const first = agents.generate(process.cwd(), "one", () => false);
+		await assert.rejects(() => agents.generate(process.cwd(), "two", () => false), /already being generated/);
+		assert.strictEqual(await first, "feat(auth): add token refresh");
+		await agents.generate(process.cwd(), "three", () => false); // the lock was released
+		agents.dispose();
+	});
+
+	await test("pi dying mid-generation fails at once instead of waiting for the timeout", async () => {
+		const agents = makeAgent("crash");
+		await assert.rejects(() => agents.generate(process.cwd(), "diff", () => false), /pi process exited/);
+		agents.dispose();
+	});
+
+	await test("restarting mid-generation fails at once", async () => {
+		const agents = makeAgent("hang");
+		await agents.ready(process.cwd());
+		setTimeout(() => agents.restartAll(), 300);
+		await assert.rejects(() => agents.generate(process.cwd(), "diff", () => false), /client disposed/);
+	});
+
+	await test("pi closing its stdin is an error, not an uncaught EPIPE", async () => {
+		const agents = makeAgent("closed_stdin");
+		await assert.rejects(
+			() => agents.generate(process.cwd(), "x".repeat(500_000), () => false),
+			/stdin|exited/,
+		);
+		agents.dispose();
+	});
+
 	await test("a missing pi executable gives an actionable error", async () => {
 		const agents = makeAgent("success", { piPath: "/does/not/exist/pi" });
 		await assert.rejects(
@@ -196,6 +227,9 @@ function tmpRepo() {
 		assert.strictEqual(sanitizeMessage('"feat: x"'), "feat: x");
 		assert.strictEqual(sanitizeMessage("feat: x"), "feat: x");
 		assert.strictEqual(sanitizeMessage("feat: x\n\nsome body"), "feat: x\n\nsome body");
+		const sample = "feat: x\n\nExample:\n```js\nfoo()\n```\nDone";
+		assert.strictEqual(sanitizeMessage(sample), sample, "a code sample in the body must survive");
+		assert.strictEqual(sanitizeMessage("Sure! Here it is:\n\n```\nfeat: x\n```"), "feat: x");
 	});
 
 	console.log("\n--- git context ---");
@@ -303,6 +337,91 @@ function tmpRepo() {
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
 
+	await test("files inside a new untracked folder get a diff", async () => {
+		const { dir } = tmpRepo();
+		fs.mkdirSync(path.join(dir, "feat"));
+		fs.writeFileSync(path.join(dir, "feat", "a.ts"), "export const a = 1;\n");
+		const ctx = await gatherCommitContext(dir, FIXED_BUDGET);
+		assert.deepStrictEqual(ctx.fileDiffs.map((d) => d.file), ["feat/a.ts"]);
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	await test("likely secrets are listed by name, even when renamed", async () => {
+		const { dir, git } = tmpRepo();
+		fs.writeFileSync(path.join(dir, "prod.pem"), "KEYDATA\n".repeat(20));
+		git("add", ".");
+		git("commit", "-q", "-m", "base");
+		git("mv", "prod.pem", "renamed.txt");
+		const names = [".env", ".env.local", "server.key", "id_rsa"];
+		for (const name of names) fs.writeFileSync(path.join(dir, name), "KEYDATA\n");
+		fs.writeFileSync(path.join(dir, "environment.ts"), "export {};\n");
+		git("add", ".");
+		const ctx = await gatherCommitContext(dir, FIXED_BUDGET);
+		assert.ok(!buildUserMessage(ctx).includes("KEYDATA"), "secret content leaked");
+		for (const name of [...names, "renamed.txt"]) assert.ok(ctx.omitted.includes(name), name);
+		assert.deepStrictEqual(ctx.fileDiffs.map((d) => d.file), ["environment.ts"]);
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	await test("thousands of files do not blow up the prompt outside the diff budget", async () => {
+		const { dir, git } = tmpRepo();
+		for (let i = 0; i < 1000; i++) fs.writeFileSync(path.join(dir, `some_long_module_name_${i}.ts`), "x\n");
+		git("add", ".");
+		const message = buildUserMessage(await gatherCommitContext(dir, FIXED_BUDGET));
+		assert.ok(message.length < 20_000, `prompt has ${message.length} chars`);
+		assert.match(message, /and 880 more/);
+		assert.match(message, /1000 files changed/);
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	await test("user git config does not alter the diff", async () => {
+		const { dir, git } = tmpRepo();
+		git("config", "color.ui", "always");
+		git("config", "diff.external", "true");
+		fs.writeFileSync(path.join(dir, "a.ts"), "x\n");
+		git("add", ".");
+		const ctx = await gatherCommitContext(dir, FIXED_BUDGET);
+		assert.strictEqual(ctx.fileDiffs[0]?.diff, "new file mode 100644\n@@ -0,0 +1 @@\n+x");
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	await test("brackets in a file name are not a glob", async () => {
+		const { dir, git } = tmpRepo();
+		fs.writeFileSync(path.join(dir, "[id].ts"), "bracket\n");
+		fs.writeFileSync(path.join(dir, "i.ts"), "plain\n");
+		git("add", ".");
+		const ctx = await gatherCommitContext(dir, FIXED_BUDGET);
+		assert.ok(!ctx.fileDiffs.find((d) => d.file === "[id].ts").diff.includes("plain"));
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	await test("renames and deletions do not send the whole file", async () => {
+		const { dir, git } = tmpRepo();
+		fs.writeFileSync(path.join(dir, "old.ts"), "moved line\n".repeat(50));
+		fs.writeFileSync(path.join(dir, "gone.ts"), "deleted line\n".repeat(50));
+		git("add", ".");
+		git("commit", "-q", "-m", "base");
+		git("mv", "old.ts", "new.ts");
+		git("rm", "-q", "gone.ts");
+		const ctx = await gatherCommitContext(dir, FIXED_BUDGET);
+		const diffOf = (file) => ctx.fileDiffs.find((d) => d.file === file).diff;
+		assert.match(diffOf("new.ts"), /rename from old\.ts/);
+		assert.ok(!diffOf("new.ts").includes("moved line"));
+		assert.match(diffOf("gone.ts"), /deleted file/);
+		assert.ok(!diffOf("gone.ts").includes("deleted line"));
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	await test("a source folder named build is not treated as generated", async () => {
+		const { dir, git } = tmpRepo();
+		fs.mkdirSync(path.join(dir, "src", "build"), { recursive: true });
+		fs.writeFileSync(path.join(dir, "src", "build", "a.ts"), "x\n");
+		git("add", ".");
+		const ctx = await gatherCommitContext(dir, FIXED_BUDGET);
+		assert.deepStrictEqual(ctx.fileDiffs.map((d) => d.file), ["src/build/a.ts"]);
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
 	await test("a clean repository raises NoChangesError", async () => {
 		const { dir } = tmpRepo();
 		await assert.rejects(() => gatherCommitContext(dir, FIXED_BUDGET), NoChangesError);
@@ -401,6 +520,14 @@ function tmpRepo() {
 		}
 	});
 
+	await test("a repository cannot choose which executable runs", () => {
+		const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+		const props = Object.assign({}, ...manifest.contributes.configuration.map((c) => c.properties));
+		for (const key of ["piPath", "extraArgs"]) {
+			assert.strictEqual(props[`pi-ide-commiter.${key}`].scope, "machine", key);
+		}
+	});
+
 	await test("no when-clause hides commands from the palette", () => {
 		const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
 		const palette = manifest.contributes.menus.commandPalette ?? [];
@@ -490,6 +617,105 @@ function tmpRepo() {
 			process.env.SHELL = savedShell;
 			clearPiPathCache();
 		}
+	});
+
+	await test("runs pi when node is only on the login shell's PATH", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ide-commiter-test-"));
+		const shell = path.join(dir, "shell");
+		fs.copyFileSync(STUB, path.join(dir, "pi"));
+		fs.chmodSync(path.join(dir, "pi"), 0o755);
+		fs.writeFileSync(
+			shell,
+			`#!/bin/sh\nPATH="${dir}:${path.dirname(process.execPath)}:/usr/bin:/bin"\neval "$2"\n`,
+			{ mode: 0o755 },
+		);
+		const saved = { PATH: process.env.PATH, SHELL: process.env.SHELL };
+		try {
+			process.env.PATH = "/does/not/exist";
+			process.env.SHELL = shell;
+			for (const piPath of ["", path.join(dir, "pi")]) {
+				clearPiPathCache();
+				const agents = makeAgent("success", { piPath });
+				const message = await agents.generate(os.tmpdir(), "diff", () => false);
+				assert.strictEqual(message, "feat(auth): add token refresh");
+				agents.dispose();
+			}
+		} finally {
+			Object.assign(process.env, saved);
+			clearPiPathCache();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	await test("a configured path is verified once, and again when it changes", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ide-commiter-test-"));
+		const calls = path.join(dir, "calls");
+		const pi = path.join(dir, "pi");
+		fs.writeFileSync(pi, `#!/bin/sh\necho x >> "${calls}"\necho 1.0.0\n`, { mode: 0o755 });
+		clearPiPathCache();
+		await resolvePiPath(pi, quiet);
+		await resolvePiPath(pi, quiet);
+		assert.strictEqual(fs.readFileSync(calls, "utf8"), "x\n");
+		assert.strictEqual(await resolvePiPath(STUB, quiet), STUB, "served the old path");
+		clearPiPathCache();
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	console.log("\n--- commit box ---");
+
+	await test("asks before overwriting text typed during the generation, and can be cancelled", async () => {
+		const { dir } = tmpRepo();
+		fs.writeFileSync(path.join(dir, "a.ts"), "x\n");
+		const inputBox = { value: "" };
+		const repo = { rootUri: { fsPath: dir }, inputBox };
+		const commands = {};
+		let answer;
+		let asked = 0;
+		let progress;
+		const disposable = { dispose() {} };
+		const api = { repositories: [repo], getRepository: () => repo };
+		const vscode = {
+			Uri: { file: (fsPath) => ({ fsPath }) },
+			ProgressLocation: { SourceControl: 1, Notification: 15 },
+			extensions: { getExtension: () => ({ isActive: true, exports: { enabled: true, getAPI: () => api } }) },
+			commands: { registerCommand: (id, fn) => ((commands[id] = fn), disposable) },
+			workspace: {
+				getConfiguration: () => ({
+					get: (key, fallback) => ({ piPath: STUB, warmOnStartup: false })[key] ?? fallback,
+				}),
+				onDidChangeConfiguration: () => disposable,
+			},
+			window: {
+				createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
+				showErrorMessage: async (message) => assert.fail(message),
+				showWarningMessage: async () => (asked++, answer),
+				withProgress: async (options, task) => {
+					progress = options;
+					const running = task({}, { isCancellationRequested: false });
+					inputBox.value = "typed meanwhile";
+					await running;
+				},
+			},
+		};
+		const Module = require("node:module");
+		const load = Module._load;
+		Module._load = (id, ...rest) => (id === "vscode" ? vscode : load(id, ...rest));
+		process.env.PI_STUB_MODE = "success";
+		const extension = require("../out/extension.js");
+		Module._load = load;
+		extension.activate({ subscriptions: [] });
+
+		await commands["pi-ide-commiter.generate"]();
+		assert.strictEqual(asked, 1);
+		assert.strictEqual(inputBox.value, "typed meanwhile", "the user's text was lost");
+		assert.deepStrictEqual([progress.location, progress.cancellable], [15, true]);
+
+		inputBox.value = "";
+		answer = "Replace";
+		await commands["pi-ide-commiter.generate"]();
+		assert.strictEqual(inputBox.value, "feat(auth): add token refresh");
+		extension.deactivate();
+		fs.rmSync(dir, { recursive: true, force: true });
 	});
 
 	console.log("\n--- automatic budget ---");

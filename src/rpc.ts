@@ -10,6 +10,8 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 
+import { piEnv } from "./locate.js";
+
 export interface RpcResponse {
 	id?: string;
 	type: "response";
@@ -91,11 +93,13 @@ export class PiRpcClient {
 		const proc = spawn(this.opts.piPath, args, {
 			cwd: this.opts.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: { ...process.env, NO_COLOR: "1" },
+			env: piEnv(),
 		});
 		this.proc = proc;
 		this.buffer = "";
 
+		// Without a listener, pi closing its stdin mid-write is an uncaught EPIPE.
+		proc.stdin?.on("error", (err) => this.opts.log(`[rpc] stdin error: ${err.message}`));
 		proc.stdout?.setEncoding("utf8");
 		proc.stdout?.on("data", (chunk: string) => this.onStdout(chunk));
 		proc.stderr?.setEncoding("utf8");
@@ -113,6 +117,8 @@ export class PiRpcClient {
 		const spawned = new Promise<void>((resolve, reject) => {
 			proc.once("spawn", () => resolve());
 			proc.once("error", (err: NodeJS.ErrnoException) => {
+				// A failed spawn emits no "exit"; keeping it would look like a live process.
+				if (proc.pid === undefined && this.proc === proc) this.proc = undefined;
 				if (err.code === "ENOENT") {
 					reject(new Error(`pi executable not found: "${this.opts.piPath}".`));
 				} else {
@@ -167,9 +173,13 @@ export class PiRpcClient {
 			return;
 		}
 
+		this.emit(parsed as RpcEvent);
+	}
+
+	private emit(event: RpcEvent): void {
 		for (const handler of this.handlers) {
 			try {
-				handler(parsed as RpcEvent);
+				handler(event);
 			} catch (err) {
 				this.opts.log(`[rpc] handler threw: ${String(err)}`);
 			}
@@ -181,6 +191,8 @@ export class PiRpcClient {
 			resolve({ id, type: "response", command: "unknown", success: false, error: reason });
 		}
 		this.pending.clear();
+		// A prompt already accepted has nothing pending; its listener must hear about it too.
+		this.emit({ type: "client_closed", reason });
 	}
 
 	/** Sends a command and waits for the response correlated by id. */

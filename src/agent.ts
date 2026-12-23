@@ -51,6 +51,8 @@ export class GenerationError extends Error {}
 
 export class AgentManager {
 	private readonly entries = new Map<string, Entry>();
+	/** Repositories with a generation in flight: two would read each other's events. */
+	private readonly busy = new Set<string>();
 
 	constructor(
 		private readonly getConfig: (cwd: string) => AgentConfig,
@@ -150,24 +152,31 @@ export class AgentManager {
 	 * commit.
 	 */
 	async generate(cwd: string, userMessage: string, isCancelled: () => boolean): Promise<string> {
-		const cfg = this.getConfig(cwd);
-		const { client } = await this.ready(cwd);
-
-		const entry = this.entries.get(cwd);
-		if (entry?.idleTimer) {
-			clearTimeout(entry.idleTimer);
-			entry.idleTimer = undefined;
+		if (this.busy.has(cwd)) {
+			throw new GenerationError("a commit message is already being generated for this repository");
 		}
-
-		const reset = await client.send({ type: "new_session" }, 15_000);
-		if (!reset.success) {
-			// A dirty session would produce a message contaminated by the last commit.
-			throw new GenerationError(`could not clear the session: ${reset.error ?? "error"}`);
-		}
+		this.busy.add(cwd);
 
 		try {
+			const cfg = this.getConfig(cwd);
+			const { client } = await this.ready(cwd);
+
+			const entry = this.entries.get(cwd);
+			if (entry?.idleTimer) {
+				clearTimeout(entry.idleTimer);
+				entry.idleTimer = undefined;
+			}
+
+			const reset = await client.send({ type: "new_session" }, 15_000);
+			if (!reset.success) {
+				// A dirty session would produce a message contaminated by the last commit.
+				throw new GenerationError(`could not clear the session: ${reset.error ?? "error"}`);
+			}
+			if (isCancelled()) throw new GenerationError("cancelled");
+
 			return await this.runPrompt(client, userMessage, cfg.timeoutMs, isCancelled);
 		} finally {
+			this.busy.delete(cwd);
 			this.scheduleIdleShutdown(cwd);
 		}
 	}
@@ -210,6 +219,11 @@ export class AgentManager {
 			}, 200);
 
 			const unsubscribe = client.onEvent((event: RpcEvent) => {
+				if (event.type === "client_closed") {
+					finish(() => reject(new GenerationError(`generation interrupted: ${event.reason}`)));
+					return;
+				}
+
 				if (event.type === "message_end") {
 					const message = event.message as
 						| {

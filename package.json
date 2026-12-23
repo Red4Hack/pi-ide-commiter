@@ -87,6 +87,7 @@
         "properties": {
           "pi-ide-commiter.piPath": {
             "type": "string",
+            "scope": "machine",
             "default": "",
             "markdownDescription": "Path to the `pi` executable. **Empty means automatic detection** (inherited PATH, login shell, and known install directories). Only set this if detection fails — use the output of `which pi`."
           },
@@ -116,6 +117,7 @@
           },
           "pi-ide-commiter.extraArgs": {
             "type": "array",
+            "scope": "machine",
             "items": {
               "type": "string"
             },

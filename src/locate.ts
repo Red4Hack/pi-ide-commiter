@@ -9,7 +9,6 @@
  */
 
 import { execFile } from "node:child_process";
-import { access, constants } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +16,17 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const isWindows = platform() === "win32";
+
+/** PATH as the login shell sees it; set only when the inherited one was not enough. */
+let loginPath: string | undefined;
+
+/**
+ * Environment for running pi. pi is a `#!/usr/bin/env node` script, so finding it
+ * is not enough: node has to be on the PATH as well.
+ */
+export function piEnv(): NodeJS.ProcessEnv {
+	return { ...process.env, NO_COLOR: "1", ...(loginPath ? { PATH: loginPath } : {}) };
+}
 
 /** Directories used by the package managers that typically install pi. */
 function knownInstallPaths(): string[] {
@@ -51,7 +61,7 @@ async function verify(candidate: string): Promise<string | undefined> {
 		const { stdout } = await execFileAsync(candidate, ["--version"], {
 			timeout: 10_000,
 			encoding: "utf8",
-			env: { ...process.env, NO_COLOR: "1" },
+			env: piEnv(),
 		});
 		if (/\d+\.\d+/.test(stdout)) return candidate;
 	} catch {
@@ -60,7 +70,7 @@ async function verify(candidate: string): Promise<string | undefined> {
 	return undefined;
 }
 
-/** Asks the user's login shell where pi lives. */
+/** Asks the user's login shell where pi lives, and adopts its PATH for piEnv(). */
 async function askLoginShell(): Promise<string[]> {
 	if (isWindows) {
 		try {
@@ -79,17 +89,19 @@ async function askLoginShell(): Promise<string[]> {
 
 	const shell = process.env.SHELL || "/bin/sh";
 	const found: string[] = [];
+	const paths: string[] = [];
 	// -lic picks up PATH set in interactive rc files (.zshrc, where bun/nvm write);
 	// -lc picks up login profiles (.profile, .zprofile).
 	for (const flags of ["-lic", "-lc"]) {
 		try {
-			const { stdout } = await execFileAsync(shell, [flags, "command -v pi"], {
+			const { stdout } = await execFileAsync(shell, [flags, 'command -v pi; echo "PATH=$PATH"'], {
 				timeout: 10_000,
 				encoding: "utf8",
 				env: { ...process.env, NO_COLOR: "1" },
 			});
 			for (const line of stdout.split("\n")) {
 				const path = line.trim();
+				if (path.startsWith("PATH=/")) paths.push(path.slice(5));
 				// A noisy rc file may print other things; only absolute paths matter.
 				if (path.startsWith("/") && !found.includes(path)) found.push(path);
 			}
@@ -97,6 +109,7 @@ async function askLoginShell(): Promise<string[]> {
 			/* shell did not cooperate; try the next strategy */
 		}
 	}
+	if (paths.length) loginPath = [...paths, process.env.PATH ?? ""].filter(Boolean).join(":");
 	return found;
 }
 
@@ -110,10 +123,11 @@ export class PiNotFoundError extends Error {
 	}
 }
 
-let cached: string | undefined;
+let cached: { configured: string; path: string } | undefined;
 
 export function clearPiPathCache(): void {
 	cached = undefined;
+	loginPath = undefined;
 }
 
 /**
@@ -126,20 +140,21 @@ export async function resolvePiPath(
 	log: (line: string) => void,
 ): Promise<string> {
 	const explicit = configured.trim();
+	if (cached?.configured === explicit) return cached.path;
+	const remember = (path: string): string => {
+		cached = { configured: explicit, path };
+		return path;
+	};
+
 	if (explicit) {
-		try {
-			await access(explicit, constants.X_OK);
-		} catch {
-			// It may be a bare name on the PATH rather than a path; let verify decide.
-		}
-		const ok = await verify(explicit);
-		if (ok) return ok;
+		if (await verify(explicit)) return remember(explicit);
+		// The path may be right and only node missing from the inherited PATH.
+		await askLoginShell();
+		if (await verify(explicit)) return remember(explicit);
 		throw new Error(
 			`pi-ide-commiter.piPath points at "${explicit}", which did not answer "pi --version". Fix it, or leave it empty for automatic detection.`,
 		);
 	}
-
-	if (cached) return cached;
 
 	const tried: string[] = [];
 
@@ -148,8 +163,7 @@ export async function resolvePiPath(
 	const onPath = await verify(isWindows ? "pi.cmd" : "pi");
 	if (onPath) {
 		log("[locate] found pi on the inherited PATH");
-		cached = onPath;
-		return onPath;
+		return remember(onPath);
 	}
 
 	// 2. Login shell — covers the GUI launcher case.
@@ -158,8 +172,7 @@ export async function resolvePiPath(
 		const ok = await verify(candidate);
 		if (ok) {
 			log(`[locate] found pi via login shell: ${ok}`);
-			cached = ok;
-			return ok;
+			return remember(ok);
 		}
 	}
 
@@ -169,8 +182,7 @@ export async function resolvePiPath(
 		const ok = await verify(candidate);
 		if (ok) {
 			log(`[locate] found pi in a known location: ${ok}`);
-			cached = ok;
-			return ok;
+			return remember(ok);
 		}
 	}
 

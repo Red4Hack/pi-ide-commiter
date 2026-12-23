@@ -65,6 +65,13 @@ function handle(cmd) {
 		});
 		return;
 	}
+	if (cmd.type === "new_session" && mode === "closed_stdin") {
+		emit({ id: cmd.id, type: "response", command: cmd.type, success: true });
+		process.stdin.destroy();
+		fs.closeSync(0);
+		setTimeout(() => process.exit(1), 1000);
+		return;
+	}
 	if (cmd.type === "set_auto_retry" || cmd.type === "new_session" || cmd.type === "abort") {
 		emit({ id: cmd.id, type: "response", command: cmd.type, success: true });
 		return;
@@ -78,6 +85,10 @@ function handle(cmd) {
 	emit({ id: cmd.id, type: "response", command: "prompt", success: true });
 
 	if (mode === "hang") return; // never answers: exercises the timeout
+	if (mode === "crash") {
+		setTimeout(() => process.exit(1), 50); // dies after accepting the prompt
+		return;
+	}
 
 	emit({ type: "agent_start" });
 	emit({ type: "turn_start" });

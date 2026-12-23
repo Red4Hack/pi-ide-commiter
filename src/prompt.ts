@@ -77,6 +77,9 @@ function withCustomInstructions(base: string, custom: string | undefined): strin
 	return `${base}\n\nAdditional instructions from the user. Where these conflict with the rules above, follow these:\n${extra}`;
 }
 
+/** Names are cheap one by one, but thousands of them would dwarf the diff budget. */
+const MAX_OMITTED_NAMES = 100;
+
 export function buildUserMessage(ctx: CommitContext): string {
 	const parts: string[] = [];
 
@@ -107,9 +110,10 @@ export function buildUserMessage(ctx: CommitContext): string {
 	}
 
 	if (ctx.omitted.length > 0) {
+		const hidden = ctx.omitted.length - MAX_OMITTED_NAMES;
 		parts.push(
 			"",
-			`Changed files whose diff was not sent (lockfiles, generated/binary files or over the file limit): ${ctx.omitted.join(", ")}`,
+			`Changed files whose diff was not sent (lockfiles, generated/binary files, possible secrets or over the file limit): ${ctx.omitted.slice(0, MAX_OMITTED_NAMES).join(", ")}${hidden > 0 ? `, and ${hidden} more` : ""}`,
 		);
 	}
 
@@ -136,9 +140,12 @@ export function sanitizeMessage(raw: string): string {
 	const fence = text.match(/^```[a-zA-Z]*\n([\s\S]*?)\n?```$/);
 	if (fence) text = fence[1].trim();
 
-	// Preamble before a fence ("Sure! Here it is:\n```\n...\n```").
-	const inner = text.match(/```[a-zA-Z]*\n([\s\S]*?)\n?```/);
-	if (inner && text.includes("```")) text = inner[1].trim();
+	// Preamble before a fence ("Sure! Here it is:\n```\n...\n```"). A fence further
+	// down is a code sample inside the commit body and must stay.
+	const inner = text.match(
+		/^(?:(?:[^\n]*:|(?:here|sure|okay|ok)\b[^\n]*)\s*\n)?```[a-z]*\n([\s\S]*?)\n?```/i,
+	);
+	if (inner) text = inner[1].trim();
 
 	// A preamble line followed by the actual message.
 	const lines = text.split("\n");

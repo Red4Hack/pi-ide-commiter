@@ -44,7 +44,7 @@ export interface CommitContext {
 	recentSubjects: string[];
 	/** Some diff was cut for budget reasons. */
 	truncated: boolean;
-	/** Files skipped as noise (lockfiles) or for exceeding maxFiles. */
+	/** Files skipped as noise (lockfiles), as likely secrets, or for exceeding maxFiles. */
 	omitted: string[];
 }
 
@@ -71,10 +71,17 @@ export async function runGit(
 }
 
 /** Parses `git status --porcelain -z`, handling renames (which emit two records). */
-export function parsePorcelain(stdout: string): { files: string[]; untracked: Set<string> } {
+export function parsePorcelain(stdout: string): {
+	files: string[];
+	stagedFiles: string[];
+	untracked: Set<string>;
+	renamedFrom: Map<string, string>;
+} {
 	const entries = stdout.split("\0").filter((e) => e.length > 0);
 	const files: string[] = [];
+	const stagedFiles: string[] = [];
 	const untracked = new Set<string>();
+	const renamedFrom = new Map<string, string>();
 
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i];
@@ -84,15 +91,22 @@ export function parsePorcelain(stdout: string): { files: string[]; untracked: Se
 
 		files.push(path);
 		if (code === "??") untracked.add(path);
+		else if (code[0] !== " ") stagedFiles.push(path);
 		// Rename/copy: the next record is the original path — consume it.
-		if (code[0] === "R" || code[0] === "C") i++;
+		if (/[RC]/.test(code)) renamedFrom.set(path, entries[++i]);
 	}
 
-	return { files, untracked };
+	return { files, stagedFiles, untracked, renamedFrom };
 }
 
-/** Generated, bundled or binary files: their diff says nothing about intent. */
-const GENERATED = /(^|\/)(dist|build|out|coverage|node_modules|vendor)\/|\.(min\.js|min\.css|map|snap|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|zip|vsix)$/i;
+/** Files that usually hold credentials: their content must never reach the provider. */
+const SECRET = /(^|\/)(\.env[^/]*|id_(rsa|ecdsa|ed25519)[^/]*|[^/]+\.(env|pem|key))$/i;
+
+/**
+ * Generated, bundled or binary files: their diff says nothing about intent.
+ * `build` and `out` are left to .gitignore: they are also real source folders.
+ */
+const GENERATED = /(^|\/)(dist|coverage|node_modules|vendor)\/|\.(min\.js|min\.css|map|snap|png|jpe?g|gif|webp|ico|pdf|woff2?|ttf|zip|vsix)$/i;
 
 function isNoisy(file: string): boolean {
 	const base = file.split("/").pop() ?? file;
@@ -147,20 +161,26 @@ function allocate(sizes: number[], total: number, perFile: number): number[] {
 	return limits;
 }
 
+/** User config (colour, external diff tools) and glob characters in names must not alter the output. */
+const DIFF = ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "-M"];
+
 export async function gatherCommitContext(
 	cwd: string,
 	opts: GitContextOptions,
 ): Promise<CommitContext> {
-	const [branchRes, stagedRes, statusRes] = await Promise.all([
+	const [branchRes, statusRes] = await Promise.all([
 		runGit(cwd, ["branch", "--show-current"]),
-		runGit(cwd, ["diff", "--cached", "--name-only", "-z"]),
-		runGit(cwd, ["status", "--porcelain", "-z"]),
+		// -uall: without it a new folder is one entry, and its files never get a diff.
+		runGit(cwd, ["status", "--porcelain", "-z", "-uall"]),
 	]);
 
-	const stagedFiles = stagedRes.stdout.split("\0").filter((f) => f.length > 0);
+	const {
+		files: worktreeFiles,
+		stagedFiles,
+		untracked,
+		renamedFrom,
+	} = parsePorcelain(statusRes.stdout);
 	const staged = stagedFiles.length > 0;
-
-	const { files: worktreeFiles, untracked } = parsePorcelain(statusRes.stdout);
 	const allFiles = staged ? stagedFiles : worktreeFiles;
 
 	if (allFiles.length === 0) {
@@ -168,10 +188,10 @@ export async function gatherCommitContext(
 	}
 
 	// Diff base: the index when something is staged, otherwise HEAD (working tree).
-	const diffBase = staged ? ["diff", "--cached"] : ["diff", "HEAD"];
+	const diffBase = [...DIFF, staged ? "--cached" : "HEAD"];
 
 	const [statRes, logRes] = await Promise.all([
-		runGit(cwd, [...diffBase, "--stat"]),
+		runGit(cwd, [...diffBase, "--stat", "--stat-count=100"]),
 		opts.recentCommitCount > 0
 			? runGit(cwd, ["log", `-${opts.recentCommitCount}`, "--format=%s"])
 			: Promise.resolve({ code: 0, stdout: "", stderr: "" }),
@@ -186,7 +206,8 @@ export async function gatherCommitContext(
 			.filter(Boolean),
 	);
 	for (const file of allFiles) {
-		if (ignored.has(file) || isNoisy(file)) omitted.push(file);
+		const secret = SECRET.test(file) || SECRET.test(renamedFrom.get(file) ?? "");
+		if (secret || ignored.has(file) || isNoisy(file)) omitted.push(file);
 		else candidates.push(file);
 	}
 	// Stable sort: source before config, tests, docs; git order within a tier.
@@ -198,10 +219,11 @@ export async function gatherCommitContext(
 	const fetched = (
 		await Promise.all(
 			candidates.slice(0, opts.maxFiles).map(async (file) => {
+				const from = renamedFrom.get(file);
 				const args =
 					!staged && untracked.has(file)
-						? ["diff", "-U2", "--no-index", "--", "/dev/null", file] // untracked: not in `git diff`
-						: [...diffBase, "-U2", "--", file];
+						? [...DIFF, "-U2", "--no-index", "--", "/dev/null", file] // untracked: not in `git diff`
+						: [...diffBase, "-U2", "--irreversible-delete", "--", ...(from ? [from] : []), file];
 				const diff = stripHeader((await runGit(cwd, args)).stdout);
 				return diff ? { file, diff } : undefined;
 			}),
